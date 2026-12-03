@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Modified by steppige (2026-12, not part of MiaAI-Lab's v1.0): TP=3 on three Sparks wired as a triangle
+# (patches 0086-0087); see README.md, "Three Sparks".
 # Serve Inkling-2-Small (default: EXL3-2.55bpw-g28; DERISKED=1 loads Derisked EXL3-2.55bpw-s28; MODEL_DIR overrides) on NVIDIA DGX Spark with
 # TensorFold (tensorfold-native): TP=2 on spark1 + spark2 by default, TP=4 on spark1..spark4 with TP=4 ./start.sh.
 # spark1 (rank 0) serves the OpenAI-compatible API and exports the local checkpoint over read-only NFSv4.2 on ConnectX-7;
@@ -27,7 +29,7 @@ case "${1:-}" in
 esac
 for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
 
-[[ "$TP" == 2 || "$TP" == 4 ]] || die "This recipe runs TP=2 (spark1, spark2) or TP=4 (spark1..spark4), not TP=$TP"
+[[ "$TP" == 2 || "$TP" == 3 || "$TP" == 4 ]] || die "This recipe runs TP=2 (spark1, spark2), TP=3 (spark1..spark3, patch 0086) or TP=4 (spark1..spark4), not TP=$TP"
 [[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT must be 1..1048576, not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL must be 1..16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS must be a positive integer, not $MAX_TOKENS"

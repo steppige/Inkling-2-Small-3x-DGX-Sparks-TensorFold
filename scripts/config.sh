@@ -1,3 +1,5 @@
+# Modified by steppige (2026-12, not part of MiaAI-Lab's v1.0): TP=3 on three Sparks wired as a triangle
+# (patches 0086-0087); see README.md, "Three Sparks".
 # Shared settings for start.sh, stop.sh and scripts/*.sh. A setting's value comes from the first of these that sets it:
 #   1. the environment: `PORT=9000 ./start.sh`, `CONTEXT=131072 ./start.sh restart`
 #   2. ./.env (KEY=value lines, read, never run)
@@ -47,11 +49,13 @@ fi
 
 # Cluster: spark1 is rank 0 (API + NFS server); the workers follow it.
 #   TP=2 (./start.sh, default):     spark1 + spark2              (ranks 0..1)
+#   TP=3 (TP=3 ./start.sh):         spark1 + spark2 + spark3     (ranks 0..2: a triangle of direct CX7
+#        cables, patch 0086: key heads 3/3/2, expert blocks 6/6/6, every pair on its own /24)
 #   TP=4 (TP=4 ./start.sh): spark1 + spark2..spark4      (ranks 0..3)
 # WORKER1..WORKER3 are always defined; only the first TP-1 of them (active_worker_ids) are prepared, checked and
 # launched. ./stop.sh cleans every worker (all_worker_ids), whichever TP ran last.
 TP="${TP:-2}"
-[[ "$TP" == 2 || "$TP" == 4 ]] || { printf '[%s] ERROR: TP must be 2 or 4, not %s\n' "$(basename "$0")" "$TP" >&2; exit 1; }
+[[ "$TP" == 2 || "$TP" == 3 || "$TP" == 4 ]] || { printf '[%s] ERROR: TP must be 2, 3 or 4, not %s\n' "$(basename "$0")" "$TP" >&2; exit 1; }
 WORKER1="${WORKER1:-spark2}"
 WORKER2="${WORKER2:-spark3}"
 WORKER3="${WORKER3:-spark4}"
@@ -97,7 +101,8 @@ SOCKET_IFNAME="${SOCKET_IFNAME:-}"
 # over the CX7 HCAs in NCCL_IB_HCA) for every gather up to a prompt call's fp32 partial; NCCL keeps the rest.
 # On at TP=2 (two ranks; any rank that cannot bring it up puts both back on NCCL), off at TP=4 (NCCL only: at four
 # ranks the engine takes it only for TF_ROCE=1). Override either way: TF_ROCE=0 ./start.sh, TF_ROCE=1 TP=4 ./start.sh.
-if [[ "$TP" == 2 ]]; then TF_ROCE="${TF_ROCE:-1}"; else TF_ROCE="${TF_ROCE:-0}"; fi
+# TP=3 (patch 0086): on as well: the triangle is a full mesh, each peer on its own /24 (TF_ROCE_HCA per node, tp4.sh).
+if [[ "$TP" == 2 || "$TP" == 3 ]]; then TF_ROCE="${TF_ROCE:-1}"; else TF_ROCE="${TF_ROCE:-0}"; fi
 
 # Engine: TensorFold PR #4841 (ajensenwaud/TensorFold ink-small-tp2) + patches/0001 for TP=4 & ModelOpt NVFP4/MXFP8
 # (patch 0008: EXL3 mcg routed experts beside BF16 dense weights; per-expert widths 2..8 bits, so mixed 2/3/4-bit
@@ -110,7 +115,7 @@ BASE_IMAGE="${BASE_IMAGE:-nvcr.io/nvidia/pytorch:26.07-py3}"
 XGRAMMAR_REPO="${XGRAMMAR_REPO:-https://github.com/mlc-ai/xgrammar}"
 XGRAMMAR_TAG=v0.2.8
 XGRAMMAR_REF=97787376faee5ed8466cfad57c99855e4ce2f6aa
-TF_TAG="tp4-${TF_REF:0:7}"
+TF_TAG="tp3-${TF_REF:0:7}"  # patches 0001-0086 (0086: three ranks); the TP=2 kit's image is tp4-*
 IMAGE="${IMAGE:-tensorfold-inkling2-small:${TF_TAG}}"
 image_hash() {
   ( cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
@@ -137,7 +142,8 @@ MAX_TOKENS="${MAX_TOKENS:-32768}"
 # TP=2: on by default since Phase 10 (0001-0016): 1x decode +16-158% at T=0, 0.7 and 1.0; 2x distinct +4.5% at T=0,
 # -0.9 to -2.3% at T=0.7/1.0; cold prefill 1.5-9% slower and a 4.1 instead of 7.1 GiB prompt cache. DRAFTS=0 for
 # long-prompt or many-concurrent-sampled loads. TP=4: off (Phase 4B: +8.5% 1x T=0, ties or loses 0.5-2.5% at T=0.7 and 4x).
-if [[ "$TP" == 2 ]]; then DRAFTS="${DRAFTS:-1}"; else DRAFTS="${DRAFTS:-0}"; fi
+# TP=3: rank 0 drafts alone (TF_INKLING2_DSPARK_TP2 splits over two ranks only); on until measured otherwise.
+if [[ "$TP" == 2 || "$TP" == 3 ]]; then DRAFTS="${DRAFTS:-1}"; else DRAFTS="${DRAFTS:-0}"; fi
 # L2 staging (0018) and the next layer's q prefetch (0014) help single-row decode only (measured at TP=2 only, so TP=4 keeps
 # both off). Phase 12, s28 TP=2: DRAFTS=0 1x
 # prose 28.33 -> 28.91 (stage) -> 30.57 (+ 0019's merged grid, now the engine default) -> 30.77 (+ q prefetch); with
@@ -152,7 +158,7 @@ fi
 # Phase 10 measured TP=2 tables from 1,101 traces (lone 1:40.3 ... 7:84.3, shared 2:49.5 ... 8:84.0); with them the
 # depth rule drafted shallower and lost 5-10% on count (60.0 vs 63.0-66.6 tok/s) for +2% prose, so both TPs keep these.
 if [[ "$DRAFTS" == 1 ]]; then
-  if [[ "$TP" == 2 ]]; then
+  if [[ "$TP" == 2 || "$TP" == 3 ]]; then  # TP=3: TP=2's tables until its own are measured
     export TF_INKLING2_LONE_COSTS="${TF_INKLING2_LONE_COSTS:-1:32.9,2:39.7,3:45.2,4:50.8,5:55.6,6:61.2,7:66.4,8:71.4}"
     export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-1:32.9,2:41.6,3:47.4,4:53.0,5:57.7,6:62.3,7:66.7,8:67.5,12:79.0,16:90.0,20:103.0,24:116.0,28:129.0,32:142.0}"
   else
@@ -219,13 +225,15 @@ else
   if [[ "$TP" == 2 ]]; then
     if [[ "$TF_INKLING2_DENSE_FP8" == 1 && "$TF_INKLING2_HEAD_FP8" == 1 ]]; then WEIGHTS_GIB="${WEIGHTS_GIB:-97}"; else WEIGHTS_GIB="${WEIGHTS_GIB:-101}"; fi
   else
-    WEIGHTS_GIB="${WEIGHTS_GIB:-58}"
+    # TP=3 (estimate until measured): 174.9 / 3 GiB of experts + rank 0's 18 of 48 query heads, the embedding,
+    # routers, a third of the head and the vision tower ~= 68 GiB; TP=4 as measured.
+    if [[ "$TP" == 3 ]]; then WEIGHTS_GIB="${WEIGHTS_GIB:-68}"; else WEIGHTS_GIB="${WEIGHTS_GIB:-58}"; fi
   fi
 fi
 CKPT_GIB="${CKPT_GIB:-$(du -sbL --apparent-size "$MODEL_DIR"/model*.safetensors 2>/dev/null | awk '{ s += $1 } END { printf "%d", s / 1073741824 + 0.5 }')}"
 GLOBAL_KV_HEADS=8
 kv_bytes_per_token() {
-  local heads=$(( GLOBAL_KV_HEADS / TP ))
+  local heads=$(( (GLOBAL_KV_HEADS + TP - 1) / TP ))  # rank 0 holds the most (3 of 8 at TP=3)
   case "$KV_DTYPE" in
     int4) echo $(( heads * 8 * 144 )) ;;
     fp8)  echo $(( heads * 8 * 264 )) ;;
@@ -245,7 +253,7 @@ mem_need_gib() {
     local pool_kv dspark_kv=0
     pool_kv=$(kv_gib "$TF_INKLING2_GLOBAL_POOL_TOKENS")
     if [[ "$DRAFTS" == 1 ]]; then
-      local heads=$(( GLOBAL_KV_HEADS / TP ))
+      local heads=$(( (GLOBAL_KV_HEADS + TP - 1) / TP ))  # rank 0 holds the most (3 of 8 at TP=3)
       dspark_kv=$(( (TF_INKLING2_GLOBAL_POOL_TOKENS * heads * 264 + 1073741823) / 1073741824 ))
     fi
     echo $(( WEIGHTS_GIB + pool_kv + dspark_kv + 1 + MEM_FLOOR_GIB ))
@@ -258,7 +266,7 @@ MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo on; else echo off; fi; }
 
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-inkling2-small}"
-STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-small-tf}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-small-tf3}"  # apart from the TP=2 kit's markers and locks
 LOG_DIR="${LOG_DIR:-$HOME/.cache/tensorfold-inkling2-small/logs}"
 IMAGE_FREE_GB="${IMAGE_FREE_GB:-40}"
 PREPARED_MARKER="$STATE_DIR/prepared"

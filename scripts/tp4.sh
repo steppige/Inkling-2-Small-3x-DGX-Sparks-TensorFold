@@ -1,3 +1,5 @@
+# Modified by steppige (2026-12, not part of MiaAI-Lab's v1.0): TP=3 on three Sparks wired as a triangle
+# (patches 0086-0087); see README.md, "Three Sparks".
 # Multi-node helpers for spark1 (rank 0) + the active workers (TP=2: spark2; TP=4: spark2..spark4):
 # SSH reachability, ConnectX-7 RoCE discovery, image shipping, read-only NFS Docker volumes + st_dev pinning, and logs.
 # Every helper here walks worker_ids, i.e. only the TP-1 active workers; stop.sh walks all_worker_ids instead.
@@ -335,9 +337,30 @@ tp4_rank_env() {
     -e "NCCL_MAX_NCHANNELS=$NCCL_CHANNELS"
     -e "TF_ROCE=$TF_ROCE"
   )
-  RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}") # every rank bootstraps on its route to MASTER_ADDR (CX7)
+  RANK_ENV+=(-e "NCCL_SOCKET_IFNAME=${NODE_DEV[r]}") # every rank bootstraps on its route to MASTER_ADDR (CX7; LAN at TP=3)
   [[ -z "${NODE_GID[r]:-}" ]] || RANK_ENV+=(-e "NCCL_IB_GID_INDEX=${NODE_GID[r]}")
   [[ -z "${NCCL_PROTO:-}" ]] || RANK_ENV+=(-e "NCCL_PROTO=$NCCL_PROTO")
+  if (( TP == 3 )); then
+    # Patch 0086's triangle (as MiaAI-Lab's GLM-5.3-Flash TP=3 kit runs on the same three Sparks): every pair of nodes
+    # on its own /24, port 0 of one node cabled to port 1 of the next, so no CX7 netdev reaches both peers. NCCL pairs
+    # device index with device index unless it routes by subnet (the base image's NCCL 2.30.7 does); TensorFold's RoCE
+    # gather takes at most two HCAs: one function a port, each on one peer's /24 (roce_hcas).
+    RANK_ENV+=(-e "NCCL_CROSS_NIC=${NCCL_CROSS_NIC:-1}" -e "NCCL_IB_SUBNET_AWARE_ROUTING=${NCCL_IB_SUBNET_AWARE_ROUTING:-1}")
+    RANK_ENV+=(-e "TF_ROCE_HCA=$(roce_hcas "${NODE_HCAS[r]}")")
+  fi
+}
+
+# The first HCA of each CX7 port in a comma list (rocep1s0f0,roceP2p1s0f0,rocep1s0f1,roceP2p1s0f1 -> rocep1s0f0,
+# rocep1s0f1): a port's two PCIe functions sit on the same cable, so one of them reaches that cable's peer.
+roce_hcas() {
+  local h port out='' seen=' '
+  for h in ${1//,/ }; do
+    port=${h##*f}
+    [[ "$seen" == *" $port "* ]] && continue
+    seen+="$port "
+    out+="${out:+,}$h"
+  done
+  printf '%s' "$out"
 }
 
 tp4_worker_mounts() {
