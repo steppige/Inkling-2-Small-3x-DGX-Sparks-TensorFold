@@ -1,0 +1,122 @@
+From c3a25ff257261477d74f468c6e9bd65939265d08 Mon Sep 17 00:00:00 2001
+From: steppige <22180443+steppige@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:00:07 +0100
+Subject: [PATCH] inkling2: admit three ranks; key heads split 3/3/2 with their
+ query groups
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/admit.zig      |  7 +++--
+ zig/src/families/inkling2/admit_test.zig |  4 +--
+ zig/src/families/inkling2/shard.zig      | 40 +++++++++++++++++++++---
+ 3 files changed, 42 insertions(+), 9 deletions(-)
+
+diff --git a/zig/src/families/inkling2/admit.zig b/zig/src/families/inkling2/admit.zig
+index 23ede2d..8fdda07 100644
+--- a/zig/src/families/inkling2/admit.zig
++++ b/zig/src/families/inkling2/admit.zig
+@@ -1,4 +1,5 @@
+-//! Inkling 2 on CUDA is admitted on GB10 (sm_121) at two or four ranks, placed by TF_INKLING2_RANK/WORLD.
++//! Inkling 2 on CUDA is admitted on GB10 (sm_121) at two, three or four ranks, placed by TF_INKLING2_RANK/WORLD.
++//! Three ranks (a triangle of direct CX7 cables) split the 8 key heads 3/3/2 with their query groups (shard.zig).
+ const std = @import("std");
+ const cuda = @import("cuda");
+ const environment = @import("sys").environment;
+@@ -7,7 +8,7 @@ pub const Refusal = error{ Inkling2RequiresSm121, Inkling2RequiresTwoRanks };
+ 
+ pub fn admit(sm: u32, world: usize) Refusal!void {
+     if (sm != 121) return error.Inkling2RequiresSm121;
+-    if (world != 2 and world != 4) return error.Inkling2RequiresTwoRanks;
++    if (world < 2 or world > 4) return error.Inkling2RequiresTwoRanks;
+ }
+ 
+ /// The first check of the family's open: the device's capability, then the rank count, before any image loads.
+@@ -18,7 +19,7 @@ pub fn check(ctx: *const cuda.Context, world: usize) (Refusal || cuda.Error)!voi
+ pub fn explain(err: anyerror) ?[]const u8 {
+     return switch (err) {
+         error.Inkling2RequiresSm121 => "Inkling 2 on CUDA is validated on GB10 (sm_121) only",
+-        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on 2 or 4 ranks: set TF_INKLING2_RANK (0..world-1) and TF_INKLING2_WORLD=2 or 4",
++        error.Inkling2RequiresTwoRanks => "Inkling 2 on CUDA runs on 2, 3 or 4 ranks: set TF_INKLING2_RANK (0..world-1) and TF_INKLING2_WORLD=2, 3 or 4",
+         error.Inkling2NoRank => "TF_INKLING2_RANK and TF_INKLING2_WORLD go together, with the rank below the world",
+         else => null,
+     };
+diff --git a/zig/src/families/inkling2/admit_test.zig b/zig/src/families/inkling2/admit_test.zig
+index 96c8a27..72a8216 100644
+--- a/zig/src/families/inkling2/admit_test.zig
++++ b/zig/src/families/inkling2/admit_test.zig
+@@ -29,8 +29,8 @@ test "inkling2 admission: GB10 at two ranks only, read from the device before an
+     driver.api.cuModuleLoadData = Fake.load;
+     const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+     Fake.sm = 121;
+-    try admit.check(&ctx, 2);
+-    for ([_]usize{ 1, 3, 4 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
++    for ([_]usize{ 2, 3, 4 }) |w| try admit.check(&ctx, w);
++    for ([_]usize{ 1, 5, 8 }) |w| try t.expectError(error.Inkling2RequiresTwoRanks, admit.check(&ctx, w));
+     for ([_]u32{ 80, 90, 100, 120, 122 }) |sm| {
+         Fake.sm = sm;
+         try t.expectError(error.Inkling2RequiresSm121, admit.check(&ctx, 2));
+diff --git a/zig/src/families/inkling2/shard.zig b/zig/src/families/inkling2/shard.zig
+index 66afb3b..a91ce47 100644
+--- a/zig/src/families/inkling2/shard.zig
++++ b/zig/src/families/inkling2/shard.zig
+@@ -31,15 +31,15 @@ pub const Share = struct {
+     inter: Span, // expert intermediate columns
+     vocab: Span, // padded vocabulary rows of the head
+ 
+-    /// The rank's share; key heads must split evenly (each rank holds whole query groups and the same cache shape).
++    /// The rank's share: whole key heads with their query groups. Key heads that do not split evenly go to the earlier
++    /// ranks (8 over 3 ranks: 3, 3, 2), so the ranks' caches differ in width but not in pages, slots or positions.
+     pub fn of(c: *const cfg.Config, padded_vocab: usize, rank: usize, world: usize) !Share {
+         return ofUnits(c, padded_vocab, 128, 128, rank, world);
+     }
+ 
+     /// The rank's share with explicit block alignment units for expert intermediate and vocabulary rows.
+     pub fn ofUnits(c: *const cfg.Config, padded_vocab: usize, inter_unit: usize, vocab_unit: usize, rank: usize, world: usize) !Share {
+-        if (c.kv_heads % world != 0) return error.BadSplit;
+-        const kv = try Span.part(c.kv_heads, 1, rank, world);
++        const kv = try Span.part(c.kv_heads, 1, rank, world); // BadSplit when there are fewer key heads than ranks
+         const g = c.group();
+         return .{
+             .rank = rank,
+@@ -68,5 +68,37 @@ test "shard: two ranks take whole key heads with their query groups, 128-wide ex
+     try std.testing.expectEqual(@as(usize, 201088), r1.vocab.hi);
+     const one = try Share.of(&c, 201088, 0, 1);
+     try std.testing.expect(one.whole() and one.heads.len() == 48 and one.inter.len() == 2304);
+-    try std.testing.expectError(error.BadSplit, Share.of(&c, 201088, 0, 3));
++    try std.testing.expectError(error.BadSplit, Share.of(&c, 201088, 0, 9));
++}
++
++test "shard: three ranks take key heads 3, 3, 2 with their query groups, 6 expert blocks each, vocab 524, 524, 523" {
++    const c: cfg.Config = .{};
++    var kv_seen: usize = 0;
++    var heads_seen: usize = 0;
++    var inter_seen: usize = 0;
++    var vocab_seen: usize = 0;
++    const want_kv = [_]usize{ 3, 3, 2 };
++    const want_vocab = [_]usize{ 524, 524, 523 };
++    for (0..3) |r| {
++        const s = try Share.of(&c, 201088, r, 3);
++        try std.testing.expectEqual(want_kv[r], s.kv.len());
++        try std.testing.expectEqual(want_kv[r] * c.group(), s.heads.len()); // whole query groups of 6
++        try std.testing.expectEqual(@as(usize, 768), s.inter.len()); // 2,304 = 18 blocks of 128 -> 6, 6, 6
++        try std.testing.expectEqual(want_vocab[r] * 128, s.vocab.len());
++        // the spans tile [0, n) in rank order
++        try std.testing.expectEqual(kv_seen, s.kv.lo);
++        try std.testing.expectEqual(heads_seen, s.heads.lo);
++        try std.testing.expectEqual(inter_seen, s.inter.lo);
++        try std.testing.expectEqual(vocab_seen, s.vocab.lo);
++        kv_seen = s.kv.hi;
++        heads_seen = s.heads.hi;
++        inter_seen = s.inter.hi;
++        vocab_seen = s.vocab.hi;
++        // the attention widths a rank's kernels see: q/gate/o 2,304 or 1,536, k/v 384 or 256, r 288 or 192
++        try std.testing.expect(s.heads.len() * c.d_rel % 32 == 0); // r is the one width not a multiple of 64
++    }
++    try std.testing.expectEqual(@as(usize, 8), kv_seen);
++    try std.testing.expectEqual(@as(usize, 48), heads_seen);
++    try std.testing.expectEqual(@as(usize, 2304), inter_seen);
++    try std.testing.expectEqual(@as(usize, 201088), vocab_seen);
+ }
+-- 
+2.43.0
+

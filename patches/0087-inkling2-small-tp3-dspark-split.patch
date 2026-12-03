@@ -1,0 +1,65 @@
+From ca225da78b723b6cf4f6a5422075e37162d0e328 Mon Sep 17 00:00:00 2001
+From: steppige <22180443+steppige@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:00:07 +0100
+Subject: [PATCH] inkling2: split the DSpark drafter over three ranks too
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ zig/src/families/inkling2/native.zig | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 69d0586..9bc478a 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -211,14 +211,14 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+     if (own.lanes.lanes.count() != 0) return error.TapsAfterStreams;
+     const d = blk: {
+         if (try splitFor(own)) |sp| {
+-            // the other rank opens its part beside this rank's (its taps on first, the same folder there)
++            // the other ranks open their parts beside this rank's (their taps on first, the same folder there)
+             var words: [256]u32 = @splat(0);
+             if (dir.len > words.len * 4) return error.DSparkPath;
+             @memcpy(std.mem.sliceAsBytes(&words)[0..dir.len], dir);
+             try own.lanes.x.draft(@backingInt(dspark.Op.open), dir.len, words[0 .. (dir.len + 3) / 4]);
+             if (dspark.Drafter.init(gpa, io, own.e, own.dir, dir, sp)) |x| break :blk x else |err| {
+                 if (err != error.DSparkPeerFailed) return err;
+-                std.log.warn("Inkling 2 Small DSpark: rank 1 could not open its part; rank 0 drafts alone (TF_INKLING2_DSPARK_TP2=0)", .{});
++                std.log.warn("Inkling 2 Small DSpark: a rank could not open its part; rank 0 drafts alone (TF_INKLING2_DSPARK_TP2=0)", .{});
+             }
+         }
+         break :blk try dspark.Drafter.init(gpa, io, own.e, own.dir, dir, null);
+@@ -229,14 +229,16 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
+     return .{ .drafter = d.drafter(), .ctx = d, .close = closeDrafter, .reserve = reserveDrafter };
+ }
+ 
+-/// TF_INKLING2_DSPARK_TP2 (default on at two ranks): the drafter split over both, when the target's head rows are
+-/// resident 8-bit or bf16 and the drafter runs FP8; else (or 0, or four ranks) rank 0 drafts alone.
++/// TF_INKLING2_DSPARK_TP2 (default on at two and three ranks): the drafter split over every rank (Part.of: key heads
++/// with their query groups and 128-row intermediate blocks, the earlier ranks taking any extra; at three 3/3/2 key
++/// heads), when the target's head rows are resident 8-bit or bf16 and the drafter runs FP8; else (or 0, or four ranks)
++/// rank 0 drafts alone. The split's gathers, joins and residual norms take the rank count (P) as an argument.
+ fn splitFor(own: *Owned) !?dspark.Split {
+     const env = @import("sys").environment;
+     const sh = own.e.w.share;
+-    if (!try env.read(bool, "TF_INKLING2_DSPARK_TP2", sh.world == 2)) return null;
+-    const why: ?[]const u8 = if (sh.world != 2)
+-        "it splits over two ranks"
++    if (!try env.read(bool, "TF_INKLING2_DSPARK_TP2", sh.world == 2 or sh.world == 3)) return null;
++    const why: ?[]const u8 = if (sh.world != 2 and sh.world != 3)
++        "it splits over two or three ranks"
+     else if (own.e.w.head == .exl3)
+         "the head is EXL3 (no resident 8-bit or bf16 rows to score on)"
+     else if (!try env.read(bool, "TF_INKLING2_DSPARK_FP8", true))
+@@ -247,7 +249,7 @@ fn splitFor(own: *Owned) !?dspark.Split {
+         std.log.warn("Inkling 2 Small DSpark: TF_INKLING2_DSPARK_TP2 off: {s}; rank 0 drafts alone", .{w});
+         return null;
+     }
+-    return .{ .rank = 0, .world = 2, .group = &own.group.?, .leader = &own.lanes.x };
++    return .{ .rank = 0, .world = sh.world, .group = &own.group.?, .leader = &own.lanes.x };
+ }
+ 
+ fn gib(n: usize) f64 {
+-- 
+2.43.0
+
