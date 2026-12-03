@@ -13,7 +13,9 @@
 
 > **Release v1.0** (2026-12-02): the first release of this recipe, TensorFold patches `0001`–`0085`.
 
-Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0085`).
+> **This fork adds three Sparks: TP=3 on three DGX Sparks wired as a triangle of direct CX7 cables (experimental, patches `0086`–`0087`).** Measured on the same Sparks against TP=2: +55% Italian prose, +46% English prose, +29% code for one request, 171 tok/s prose with 8 at once. See [Three Sparks](#three-sparks-tp3-triangle-experimental); everything else is MiaAI-Lab's v1.0.
+
+Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)**, **3× DGX Spark wired as a triangle (TP=3, experimental, patches `0086`–`0087`)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0085`).
 
 The checkpoint (~188 GiB) lives on `spark1` only; workers mount it read-only over NFSv4.2 on ConnectX-7 (`10.80.0.1`) and communicate via RoCE v2 / NCCL.
 
@@ -124,7 +126,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `AUTO_DOWNLOAD` | `1` | Auto-download `HF_REPO` into `MODEL_DIR` if missing or incomplete (`0` disables) |
 | `HF_REPO` | Derived from `DERISKED` | Hugging Face repo ID for auto-download |
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Small-EXL3-2.55bpw-g28` | Local checkpoint path on `spark1` (`DERISKED=1`: `$HOME/models/hf/Inkling-2-Small-Derisked-EXL3-2.55bpw-s28`) |
-| `TP` | `2` | Tensor-parallel ranks: `2` (spark1 + spark2) or `4` (spark1..spark4, `TP=4 ./start.sh`) |
+| `TP` | `2` | Tensor-parallel ranks: `2` (spark1 + spark2), `3` (spark1..spark3 wired as a triangle, `TP=3 ./start.sh`, patches `0086`–`0087`, experimental: see [Three Sparks](#three-sparks-tp3-triangle-experimental)) or `4` (spark1..spark4, `TP=4 ./start.sh`) |
 | `WORKER1`..`WORKER3` | `spark2`, `spark3`, `spark4` | Worker SSH hosts |
 | `WORKER_WEIGHTS` | `nfs` | `nfs` (mount from `spark1`) or `check` (local copy on each worker) |
 | `CONTEXT` | `524288` | Context window per stream (up to `1048576`) |
@@ -133,6 +135,78 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `TF_INKLING2_GLOBAL_POOL_TOKENS` | `1048576` | Pooled global KV tokens shared across streams (`1024`-token pages) |
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
+
+## Three Sparks (TP=3, triangle, experimental)
+
+> Contributed by steppige, **not part of MiaAI-Lab's v1.0 release**: tested on one three-Spark cluster only.
+
+Two extra patches and a few script changes let the recipe run on **three** DGX Sparks whose ConnectX-7 ports are
+cabled as a **triangle** (every pair of Sparks on its own direct cable). Same checkpoint, same image recipe, same
+settings otherwise; `TP=2` and `TP=4` are unchanged.
+
+**What changes**
+
+- **Patch `0086`** (engine): Inkling 2 is admitted at 2, 3 or 4 ranks. The 8 key heads no longer have to split
+  evenly: `Span.part` gives the extra units to the earlier ranks, so three ranks hold key heads **3 / 3 / 2** with their
+  whole query groups (query heads 18 / 18 / 12), expert intermediate blocks 6 / 6 / 6 (768 columns each) and vocabulary
+  blocks 524 / 524 / 523. Caches, buffers and the paged KV pool are sized from each rank's own share; the pool has the
+  same pages on every rank, only the bytes per page differ. The reduces split the 4,608 hidden columns 1,536 a rank, and
+  the checkpoint digest the ranks compare covers whole files, so nothing else needed changing. New `shard.zig` test.
+- **Patch `0087`** (engine): the DSpark drafter split (`TF_INKLING2_DSPARK_TP2`) is on at three ranks too. Its
+  gathers, joins and residual norms already took the rank count; only `native.zig` limited it to two. A draft block
+  takes **3.75 ms** split over three ranks, against 8.39 ms with rank 0 drafting alone and 5.22 ms split over two.
+- **Scripts**: `TP=3` accepted; RoCE all-gather on (a triangle is a full mesh, unlike a ring of four, so every rank
+  reaches every other directly); DSpark on; per rank `NCCL_CROSS_NIC=1`, `NCCL_IB_SUBNET_AWARE_ROUTING=1` (the base
+  image's NCCL 2.30.7 pairs devices by subnet instead of by index) and `TF_ROCE_HCA` with one PCIe function a port;
+  KV bytes per token rounded up for rank 0's extra key head; weight estimate 68 GiB a rank.
+
+**Cabling and settings**
+
+- Each pair of Sparks on its own direct CX7 cable, each link on its own /24 (both PCIe functions of a port addressed,
+  one /24 each), MTU 9000.
+- `MASTER_ADDR` must be an address of spark1 that **both** workers reach: on a triangle no CX7 netdev reaches both
+  peers, so use spark1's LAN address (only NCCL's rendezvous goes there).
+- Point each worker at its address on **its own cable to spark1**, so ssh, the image copy and NFS stay on the cables.
+  Leave `NFS_SERVER` unset: each worker then mounts from spark1's address on its own cable. Export the checkpoint
+  read-only to both workers' cable addresses.
+
+```bash
+# .env on spark1 (example addresses)
+TP=3
+WORKER1=user@10.0.1.2          # spark2 on its cable to spark1
+WORKER2=user@10.0.5.3          # spark3 on its cable to spark1
+MASTER_ADDR=192.168.1.10       # spark1's LAN address: NCCL rendezvous only
+PARALLEL=8                     # three Sparks leave ~32 GiB free on rank 0
+TF_INKLING2_GLOBAL_POOL_TOKENS=2097152
+```
+
+Then `./start.sh` as usual (it builds the image with patches `0001`–`0087`, ships it to both workers and mounts NFS).
+
+**Measured** on three DGX Sparks (GB10) in a triangle, default checkpoint, idle server, greedy, thinking off,
+600 tokens a request; TP=2 is this recipe unchanged on two of the same Sparks with its defaults (4 streams, 1M pool),
+TP=3 runs 8 streams and a 2M pool. Aggregate tok/s for several requests at once.
+
+| Load | TP=2 | TP=3 (`0086` + `0087`) |
+| --- | ---: | ---: |
+| Italian prose ×1 | 33.0 | **51.0** |
+| English prose ×1 | 38.1 | **55.7** |
+| Code ×1 | 81.1 | **104.6** |
+| Italian prose ×4 | 75.4 | **106.8** |
+| English prose ×4 | 80.8 | **104.0** |
+| Code ×4 | 120.3 | **128.9** |
+| Prose ×8 | — (4 streams) | **171** |
+
+Rank 0 holds a 69.0 GiB model at TP=3 (98.8 GiB at TP=2), which leaves room for 8 streams, a 2M-token pool and a
+16 GiB prompt cache. An agent session (OpenClaw, thinking on, ~68K-token prompts, 99% of each prompt resumed from the
+prompt cache) ran at a median 0.7 s to first token and 45 tok/s.
+
+**Known limits**
+
+- The DSpark depth rule still uses TP=2's cost tables (`TF_INKLING2_LONE_COSTS`, `TF_INKLING2_SHARED_COSTS`); TP=3's own
+  have not been measured yet (`TF_INKLING2_VERIFY_TRACE=1`).
+- Not yet exercised at TP=3: image inputs and prompts past ~90K tokens.
+- The relative-position projection is 288 rows wide on ranks 0 and 1 (18 heads × 16); decode and the MXFP8 prompt path
+  handle it. If a cuBLASLt prompt GEMM ever refuses it, `TF_INKLING2_PREFILL_MXFP8=0` falls back to BF16.
 
 ## Credits
 
@@ -146,6 +220,12 @@ All patches (`0001`–`0085`), cluster orchestration scripts (`start.sh`, `stop.
 - **Patches `0051`–`0064`, `0066`–`0081`**: Blackwell (`sm_121`) Tensor Core acceleration — Q8 TC decode (`m16n8k16`), RoCE BF16 all-reduce, FlashAttention-2 sliding prompt attention, dense & EXL3 MXFP8 prefill (`m16n8k32`), DSpark Q4 TC & INT4-g128 vocab pick, FP8 E4M3 paged DSpark KV, FP8 E4M3 global `int4` prompt attention with chunk pre-expansion, CUDA graph capture for DSpark `walkBatch` & `encodeBatch`, TP-sharded sampled winner reduction, seed-coupled keyed Gumbel-max sampling, EXL3 K-loop interleaving, and direct BF16 `down_fuse` into RoCE.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
 - **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
+
+### TP=3 contribution
+
+- **Patches `0086`–`0087`** and the `TP=3` changes to `scripts/config.sh`, `scripts/tp4.sh` and `start.sh` (three Sparks
+  wired as a triangle): steppige, with Claude Code, on top of MiaAI-Lab's recipe and patches. The triangle's NCCL
+  settings follow MiaAI-Lab's GLM-5.3-Flash TP=3 recipe.
 
 ### Upstream Projects & Acknowledgements
 
@@ -164,6 +244,6 @@ This recipe stands on the shoulders of many outstanding open-source projects and
 
 ## License
 
-This repository (scripts, patches `0001`–`0085`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**.
+This repository (scripts, patches `0001`–`0085`, tools, and documentation) is licensed under the **[Apache License 2.0](LICENSE)**. Patches `0086`–`0087` and the TP=3 changes to the scripts are contributions under the same license.
 
 Third-party components built into the container image or adapted in patches (including TensorFold, gr8, XGrammar, DLPack, Zig, libjpeg-turbo, libwebp, and NVIDIA NGC/CUDA components) remain subject to their respective licenses, copies of which are preserved under `/opt/tensorfold/share/doc/tensorfold/` inside the built image. Model weights are governed by their respective Hugging Face model card licenses.
